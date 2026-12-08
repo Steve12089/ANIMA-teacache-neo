@@ -62,6 +62,9 @@ class CacheEntry:
     previous_residual: torch.Tensor | None = None
     accumulated_distance: float = 0.0
     signature: tuple[Any, ...] | None = None
+    last_relative_l1: float = -1.0
+    last_scaled: float = -1.0
+    last_numel: int = 0
 
 
 @dataclass
@@ -73,11 +76,13 @@ class CacheDecision:
 
 
 class AnimaTeaCacheRuntime:
-    def __init__(self, rel_l1_thresh, start_percent, end_percent, cache_device):
+    def __init__(self, rel_l1_thresh, start_percent, end_percent, cache_device, highres_mult=1.0):
         self.rel_l1_thresh = rel_l1_thresh
         self.start_percent = start_percent
         self.end_percent = end_percent
         self.cache_device = cache_device
+        self.highres_mult = highres_mult
+        self.thresh_scale = 1.0
         self.entries: dict[Any, CacheEntry] = {}
         self.schedule_key = None
         self.last_step_index = None
@@ -85,6 +90,7 @@ class AnimaTeaCacheRuntime:
 
     def reset(self):
         self.entries.clear()
+        self.thresh_scale = 1.0
         self.schedule_key = None
         self.last_step_index = None
 
@@ -168,6 +174,16 @@ class AnimaTeaCacheRuntime:
             signature = (tuple(current.shape), current.dtype, tuple(modulated_input[section].stride()))
 
             if entry.signature != signature:
+                numel = int(current.numel())
+                if entry.last_numel > 0 and numel > entry.last_numel:
+                    # Resolution went up (SPEED and other progressive-resolution
+                    # samplers). The modulated input now changes several times
+                    # faster per step, so the absolute threshold becomes
+                    # unreachable and the cache never hits again. Relax it.
+                    self.thresh_scale = max(1.0, float(self.highres_mult))
+                elif entry.last_numel > 0 and numel < entry.last_numel:
+                    self.thresh_scale = 1.0
+                entry.last_numel = numel
                 entry.previous_modulated_input = None
                 entry.previous_residual = None
                 entry.accumulated_distance = 0.0
@@ -186,11 +202,13 @@ class AnimaTeaCacheRuntime:
                 else:
                     relative_l1 = ((current - previous).abs().mean() / denominator).float().item()
                     scaled = poly1d(ANIMA_COEFFICIENTS, relative_l1)
+                    entry.last_relative_l1 = relative_l1
+                    entry.last_scaled = scaled
                     if not math.isfinite(scaled):
                         force_full = True
                     else:
                         entry.accumulated_distance += scaled
-                        if entry.accumulated_distance >= self.rel_l1_thresh:
+                        if entry.accumulated_distance >= self.rel_l1_thresh * self.thresh_scale:
                             force_full = True
 
         for key, current in zip(keys, current_inputs):
@@ -250,7 +268,8 @@ def resolve_params():
         else:
             rel_l1_thresh, start_percent, end_percent = values
         cache_device = getattr(shared.opts, "anima_teacache_cache_device", "cpu")
-        return rel_l1_thresh, start_percent, end_percent, torch.device("cuda" if cache_device == "cuda" else "cpu")
+        highres_mult = float(getattr(shared.opts, "anima_teacache_highres_mult", 1.0))
+        return rel_l1_thresh, start_percent, end_percent, torch.device("cuda" if cache_device == "cuda" else "cpu"), highres_mult
     except Exception:
         return None
 
@@ -275,6 +294,14 @@ def print_summary():
             avg_full, avg_cached,
         )
     )
+    # Counters are per-run. Without this the next generation inherits the
+    # previous run's totals and the averages grow without bound.
+    for key in ("calls", "full", "cached", "full_time", "cached_time", "step_info_missing",
+                "sigmas_missing", "sampling_sigmas_missing", "step_info_other",
+                "layout_missing", "schedule_reset", "signature_reset"):
+        _STATS[key] = 0
+    if _runtime is not None:
+        _runtime.thresh_scale = 1.0
 
 
 def install():
@@ -306,12 +333,13 @@ def teacache_forward(self, x, timesteps, context, padding_mask=None, **kwargs):
         return _original_forward(self, x, timesteps, context, padding_mask=padding_mask, **kwargs)
 
     debug = debug_enabled()
-    rel_l1_thresh, start_percent, end_percent, cache_device = params
+    rel_l1_thresh, start_percent, end_percent, cache_device, highres_mult = params
     runtime = _runtime
     runtime.rel_l1_thresh = rel_l1_thresh
     runtime.start_percent = start_percent
     runtime.end_percent = end_percent
     runtime.cache_device = cache_device
+    runtime.highres_mult = highres_mult
 
     orig_shape = list(x.shape)
 
@@ -416,12 +444,18 @@ def teacache_forward(self, x, timesteps, context, padding_mask=None, **kwargs):
         else:
             idx, total, pct = -1, -1, -1.0
         dist = 0.0
+        rel = -1.0
+        sca = -1.0
         if runtime.entries:
             first_key = next(iter(runtime.entries))
-            dist = runtime.entries[first_key].accumulated_distance
+            first_entry = runtime.entries[first_key]
+            dist = first_entry.accumulated_distance
+            rel = first_entry.last_relative_l1
+            sca = first_entry.last_scaled
         print(
             f"[Anima TeaCache dbg] step={idx}/{total} pct={pct:.2f} {branch} {elapsed:.0f}ms "
-            f"thresh={rel_l1_thresh:.3f} dist={dist:.3f} cache={cache_device}"
+            f"thresh={rel_l1_thresh:.3f}x{runtime.thresh_scale:.2f}={rel_l1_thresh * runtime.thresh_scale:.3f} "
+            f"rel_l1={rel:.4f} scaled={sca:.4f} dist={dist:.3f} cache={cache_device}"
         )
     if step_info is not None and step_info["index"] == step_info["total"] - 1:
         print_summary()
@@ -453,6 +487,14 @@ def on_ui_settings():
     shared.opts.add_option(
         "anima_teacache_cache_device",
         shared.OptionInfo("cpu", "[Anima] TeaCache: Cache Device", gr.Dropdown, {"choices": ["cuda", "cpu"]}, section=section).info("cpu saves VRAM (recommended for low VRAM); cuda is faster when VRAM allows."),
+    )
+    shared.opts.add_option(
+        "anima_teacache_highres_mult",
+        shared.OptionInfo(1.0, "[Anima] TeaCache: High-Res Threshold Multiplier", gr.Slider, {"minimum": 1.0, "maximum": 6.0, "step": 0.1}, section=section).info(
+            "When the latent resolution increases mid-run (SPEED etc.), multiply the threshold by this factor. "
+            "Full-resolution steps have 3-5x larger relative_l1, so at 1.0 the cache can never hit there again. "
+            "3.0 is the sweet spot for SPEED + UniPC. 1.0 = stock behaviour."
+        ),
     )
     shared.opts.add_option(
         "anima_teacache_debug",

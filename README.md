@@ -1,71 +1,88 @@
-# SD WebUI Forge SPEED Sampler
+# anima-teacache
 
-Stable Diffusion WebUI Forge Neo extension implementing **SPEED** (Spectral Progressive Diffusion) for faster sampling. It progressively expands the latent resolution during the denoising process, reducing calculation overhead in early steps while preserving visual quality.
+**English** | [中文](README.zh.md)
 
-This extension is designed for the **[Stable Diffusion WebUI Forge (Neo)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)** branch maintained by haoming02.
+TeaCache for **Anima** on Forge Neo ([sd-webui-forge-classic](https://github.com/Haoming02/sd-webui-forge-classic), `neo` branch).
 
----
+Ported from [ComfyUI-Anima-TeaCache](https://github.com/CocyNoric/ComfyUI-Anima-TeaCache). Caches and reuses the Anima DiT block residuals to skip part of the forward pass. Typical speedup **1.2x-2x** with minor quality loss.
 
-## References & Credits
+## What it does
 
-This WebUI Forge implementation is adapted from and based on the following works:
+- Full port of the upstream runtime: same coefficient polynomial, same decision rule
+- 9 presets, plus fully manual tuning
+- **High-resolution threshold multiplier** for samplers that change the latent resolution mid-run (SPEED and similar). Without it the cache cannot hit at all after the resolution bump
+- Saves draft/refiner style progressive runs as well
+- Settings apply immediately, no restart needed
+- Only activates on Anima models; every other architecture is untouched
 
-1. **ComfyUI Implementation:** https://github.com/ruwwww/ComfyUI-SPEED (from which this extension was ported)
-2. **Official SPEED Codebase:** https://github.com/howardhx/speed
-3. **Project Resources:**
-   - [Project Page](https://howardxiao.ca/speed/)
-   - [Paper (PDF)](https://howardxiao.ca/speed/paper/paper.pdf)
-   - [arXiv Link](https://arxiv.org/abs/2605.18736)
+## Install
 
----
-
-## Installation
-
-1. Open your Stable Diffusion WebUI Forge interface.
-2. Navigate to the **Extensions** tab, then select **Install from URL**.
-3. Paste the following URL (make sure there is **no trailing slash** at the end of the URL, or use the `.git` link):
-   ```text
-   https://github.com/nnnmouse/sdforgeneo-SPEED.git
-4. Restart the WebUI to load the extension.
-
----
+1. Drop this folder into `extensions/`
+2. Restart WebUI
 
 ## Usage
 
-1. Select **SPEED** from the main **Sampling method** dropdown in txt2img or img2img.
-2. Expand the collapsible accordion labeled **SPEED (Spectral Progressive Diffusion) Settings** at the bottom of the options panel to configure your settings.
-3. Generate your image.
+1. **Settings -> Anima**, enable **TeaCache: Enable**
+2. Pick a **Preset**, or `Custom` and tune the three values yourself
+3. Keep **Cache Device** on `cpu` for low VRAM (e.g. 2 GB); `cuda` is faster if you have room
+4. Generate as usual
 
----
+## Settings
 
-## Configuration Settings
+| Setting | Range | Default | Description |
+| --- | --- | --- | --- |
+| Enable | on/off | off | Master switch |
+| Preset | 10 entries | Custom | Loads threshold / start / end from a preset |
+| Rel L1 Thresh | 0 - 3.0 | 0.20 | Distance threshold. Higher = faster = more quality risk |
+| Start Percent | 0 - 1 | 0.0 | Skip caching before this fraction of the run |
+| End Percent | 0 - 1 | 1.0 | Skip caching after this fraction of the run |
+| Cache Device | cpu / cuda | cpu | Where the residual cache lives |
+| Debug Log | on/off | off | One line per step, plus a per-run summary |
+| Highres Mult | 1.0 - 6.0 | 1.0 | Threshold multiplier once the latent resolution grows. `1.0` = native behavior |
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| **Base Sampler** | dropdown | `euler` | The underlying solver used for each segmented generation block (e.g., `euler`, `heun`, `dpmpp_2m`). |
-| **Transform Basis** | dropdown | `dct` | The spectral basis used during resolution transition expansions. Options are `dct` and `fft`. |
-| **Transition Mode** | dropdown | `delta_optimal` | Choose `delta_optimal` to automatically compute transition thresholds based on VAE power-spectrum characteristics, or `manual` for custom step configurations. |
-| **Power-Spectrum Preset** | dropdown | `flux` | Preset parameters matching analyzed model spectra (e.g., `flux`, `wan21`). Set to `custom` to use manual inputs. |
-| **Resolution Scales** | text | `0.5, 1.0` | Comma-separated resolution fractions ending at `1.0` (e.g., `0.25, 0.5, 1.0`). |
-| **Delta Threshold** | slider | `0.01` | Noise tolerance variable used in `delta_optimal` calculations (Eq. 9 of the paper). Smaller values delay resolution transitions. |
-| **Manual Sigmas** | text | `0.85` | Comma-separated sigma thresholds representing transition checkpoints. Only utilized under `manual` transition mode. |
-| **Spectrum A / Beta** | float | (various) | Custom power-law coefficients used only when **Power-Spectrum Preset** is set to `custom`. |
-| **Transition Noise Seed Offset** | integer | `0` | Offset added to the generation seed to generate noise patterns for spectral-noise padding. |
+## Presets
 
-### Delta-Optimal Mode (Recommended)
-Set **Transition Mode** to `delta_optimal`, choose a preset (such as `flux`), and set your preferred **Resolution Scales**. The transition timings are automatically derived using the power spectrum calculations described in the paper.
+| Sampler | Tier | Rel L1 | Start | End |
+| --- | --- | --- | --- | --- |
+| Euler a | Conservative | 1.0 | 0% | 100% |
+| Euler a | Balanced | 1.5 | 0% | 100% |
+| Euler a | Aggressive | 2.5 | 0% | 100% |
+| ER SDE | Conservative | 0.15 | 0% | 100% |
+| ER SDE | Balanced | 0.20 | 0% | 100% |
+| ER SDE | Aggressive | 0.35 | 0% | 100% |
+| Euler | Conservative | 0.05 | 0% | 100% |
+| Euler | Balanced | 0.075 | 30% | 100% |
+| Euler | Aggressive | 0.075 | 10% | 100% |
 
-### Manual Mode
-Set **Transition Mode** to `manual` and specify the transition thresholds inside **Manual Sigmas**. Since sigma values decrease as denoising progresses, your sequence should be decreasing (e.g., `0.95, 0.85` for a three-scale setup).
+Euler a thresholds are high because ancestral samplers reinject noise every step. Deterministic samplers hit reliably at 0.05-0.075. If you want speed, prefer Euler or ER SDE over Euler a.
 
----
+## Progressive-resolution samplers (SPEED etc.)
 
-## BibTeX
+Set **Highres Mult** above `1.0`. Measured on SPEED + UniPC Adv bh2, order 2, 20 steps, 768x1024:
 
-```bibtex
-@article{xiao2026spectral,
-  author    = {Xiao, Howard and Chao, Brian and Yariv, Lior and Wetzstein, Gordon},
-  title     = {Spectral Progressive Diffusion for Efficient Image and Video Generation},
-  year      = {2026},
-}
-```
+| Highres Mult | Low-res hits | Full-res hits | Total time |
+| --- | --- | --- | --- |
+| 1.0 | 9/13 | 1/7 | 4:30 |
+| 3.0 | 9/13 | ~2/7 | 3:00 |
+
+Roughly 1.5x over the same config with TeaCache off, and 1.7x over a 26-step ER SDE baseline (5:00).
+
+Open the Debug Log and read the `scaled` values in the full-resolution segment. Use a multiplier high enough that a typical single step no longer exceeds the threshold on its own.
+
+## Debugging
+
+- Enable **Debug Log**: one line per step with the decision, timing, and the full distance arithmetic (`rel_l1`, `scaled`, accumulated `dist`, effective `thresh`)
+- A summary is printed at the end of every run: `calls / full / cached (hit rate)`, plus `step_info_missing / layout_missing / schedule_reset / signature_reset` counters. These are what tell you why speedup did or did not appear
+- `ANIMA_TEACACHE_DEBUG=1` is equivalent to the checkbox
+- Counters reset after each summary, so every run reports only its own numbers
+
+## Notes
+
+- Higher threshold = faster = more quality risk. Start from a preset, then step up one tier at a time and look at the image
+- The cache resets automatically when the sampler, step count, batch size or image size changes
+- Combined with SPEED the gains add rather than multiply, since both target part of the same redundancy. Suggested order: fix SPEED delta first, then the TeaCache threshold, then Highres Mult
+- `Highres Mult` has no upstream TeaCache equivalent; it only matters for progressive-resolution samplers
+
+## License
+
+Same as upstream. If a `LICENSE` file is present in this repository, it takes precedence; otherwise MIT.
