@@ -17,8 +17,6 @@ This WebUI Forge implementation is adapted from and based on the following works
    - [Paper (PDF)](https://howardxiao.ca/speed/paper/paper.pdf)
    - [arXiv Link](https://arxiv.org/abs/2605.18736)
 
-Also many thanks to Google for Gemini Flash 3.5 vibing this specific adaptation to sdneo.
-
 ---
 
 ## Installation
